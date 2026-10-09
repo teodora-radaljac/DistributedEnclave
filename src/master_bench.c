@@ -974,7 +974,7 @@ int main(int argc, char **argv)
 
     /* ── Parse command-line arguments ── */
     int target    = 2;
-    int num_runs  = 10;
+    int num_runs  = 100;
     int encrypt   = 1;
     int verify    = 0;
     int sizes[MAX_SIZES];
