@@ -1,0 +1,6 @@
+config BR2_PACKAGE_FORT_NETBENCH
+	bool "fort-netbench"
+	depends on BR2_PACKAGE_HOST_GO_TARGET_ARCH_SUPPORTS
+	help
+	  Raw TCP / TLS transfer benchmark server for the network
+	  baseline (started only when the VM boots with net_baseline=1).

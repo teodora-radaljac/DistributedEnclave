@@ -6,6 +6,9 @@ Workloads
 ---------
   DGEMM   M=2048 (N=1,2,4,8)  M=4096 (N=1,2,4,8)  M=6144 (N=4,8)
           Strong scaling: head scatters A-blocks + full B, workers return C-blocks.
+  XFER    8 B / 32 / 128 / 288 MiB (N=1,2,4,8), no computation
+          XFER_IN broadcasts one object to every worker (DGEMM's B scatter);
+          XFER_OUT fetches one object from every worker (DGEMM's C gather).
   EP      2^28 pairs per worker (weak scaling, N=1..13)
   STREAM  128 MiB/array × 3 arrays per worker (weak scaling, N=1..13)
           Triad: A = B + alpha*C; 2 warm-up passes, then all N workers
@@ -18,6 +21,7 @@ Workloads
 Metrics
 -------
   DGEMM   GFLOP/s (aggregate)
+  XFER    MiB/s   (aggregate over N workers; ms/round for the 8 B size)
   EP      Mop/s   (aggregate pairs/s)
   STREAM  GiB/s   (aggregate read+write bandwidth)
   RANDOM  ns/access (slowest worker latency)
@@ -114,6 +118,20 @@ RANDOM_ARRAY_ELEMS = RANDOM_ARRAY_BYTES // 4  # int32 indices
 RANDOM_WARMUP      = 5_000_000                # dependent accesses (outside timer)
 RANDOM_MEASURED    = 50_000_000               # timed dependent accesses
 
+# XFER: Ray object transfer with no computation (XferEndpoint).  The sizes are
+# the DGEMM B matrix at M=2048/4096/6144; 8B is small enough to travel inline
+# in the RPC, so it measures the per-round call latency floor.  Same worker
+# counts as DGEMM.
+XFER_SIZES = {
+    "8B":     8,
+    "32MiB":  32 << 20,
+    "128MiB": 128 << 20,
+    "288MiB": 288 << 20,
+}
+XFER_NS = [1, 2, 4, 8]
+
+ALL_WORKLOADS = ("DGEMM", "XFER", "EP", "STREAM", "RANDOM", "CG")
+
 
 # ---------------------------------------------------------------------------
 # Remote workloads
@@ -158,7 +176,12 @@ class DGEMMWorker:
         return True
 
     def load(self, A_block, B):
-        """Receive and store input matrices; returns True when data is local.
+        """Receive and store input matrices; returns the heap-copy time in s.
+
+        Ray has already fetched A_block and B into this node's object store and
+        deserialized them (zero-copy views) before this body runs, so the time
+        returned covers only the np.array() copies.  The head subtracts it from
+        the scatter wall time to separate memory copying from transfer.
 
         Old arrays are explicitly released before new copies are made so that
         old-B (288 MiB for M=6144) is freed before new-B is allocated.
@@ -166,12 +189,14 @@ class DGEMMWorker:
         peak usage above the 2 GiB worker limit.
         np.array() forces process-heap allocation, releasing plasma refs when
         load() returns so plasma holds at most one A_block+B pair at a time."""
+        import time
         import numpy as np
         self._A_block = None   # free old 72 MiB before new allocation
         self._B = None         # free old 288 MiB before new allocation
+        t0 = time.perf_counter()
         self._A_block = np.array(A_block)
         self._B = np.array(B)
-        return True
+        return time.perf_counter() - t0
 
     def compute(self):
         """Execute C_block = A_block @ B. Returns (t_s, flops, C_block)."""
@@ -181,6 +206,40 @@ class DGEMMWorker:
         t = time.perf_counter() - t0
         flops = 2 * self._A_block.shape[0] * self._A_block.shape[1] * self._B.shape[1]
         return t, flops, C_block
+
+
+@ray.remote(num_cpus=0)
+class XferEndpoint:
+    """Pinned actor that only moves data, so a round measures Ray's object
+    transfer path with no computation in it.
+
+      recv(arr)  head -> worker.  Ray fetches arr into this node's object store
+                 and passes a zero-copy view; the method does not read it.
+      send()     worker -> head.  Returns a buffer allocated once by prepare(),
+                 so a round is the worker-side serialization into the object
+                 store plus the transfer to the head.
+
+    These are the two directions of a DGEMM round (scatter of B, gather of C)
+    without the matmul, the heap copies, or the A/B/C bookkeeping."""
+
+    def __init__(self):
+        self._buf = None
+
+    def ready(self):
+        return True
+
+    def prepare(self, nbytes):
+        import numpy as np
+        self._buf = None
+        # np.ones, not np.empty, so every page is touched before timing.
+        self._buf = np.ones(max(nbytes // 8, 1), dtype=np.float64)
+        return True
+
+    def recv(self, arr):
+        return arr.nbytes
+
+    def send(self):
+        return self._buf
 
 
 @ray.remote
@@ -534,17 +593,23 @@ def _once_dgemm_actors(m, actors):
     starts = [sum(row_counts[:i]) for i in range(n_active)]
 
     # Put B once and each A-block separately so we can free them explicitly.
+    # t_put is head-side serialization into the head's object store; it runs
+    # on the host, outside every CVM, and is not part of t_scatter.
+    t_put0 = time.perf_counter()
     B_ref = ray.put(B)
     block_refs = [ray.put(A[starts[i]:starts[i] + row_counts[i], :])
                   for i in range(n_active)]
+    t_put = time.perf_counter() - t_put0
     del A, B  # release head-side copies immediately
 
-    # Scatter: deliver inputs to each actor, wait for acks.
+    # Scatter: deliver inputs to each actor, wait for acks.  Each ack carries
+    # that worker's heap-copy time; t_copy is the slowest worker's.
     t0 = time.perf_counter()
     load_refs = [actors[i].load.remote(block_refs[i], B_ref)
                  for i in range(n_active)]
-    ray.get(load_refs)
+    copy_times = ray.get(load_refs)
     t_scatter = time.perf_counter() - t0
+    t_copy = max(copy_times)
 
     # Force eviction from all plasma stores — actors hold heap copies via .copy()
     # so they no longer reference these plasma objects.
@@ -559,7 +624,41 @@ def _once_dgemm_actors(m, actors):
 
     t_compute = max(r[0] for r in outs)
     total_flops = sum(r[1] for r in outs)
-    return t_scatter, t_round, t_compute, total_flops
+    return t_scatter, t_round, t_compute, total_flops, t_put, t_copy
+
+
+def _make_xfer_actors(n_active, worker_node_ids):
+    """Create one XferEndpoint per worker node and wait until all are placed."""
+    actors = [XferEndpoint.options(scheduling_strategy=_pinned(worker_node_ids[i])).remote()
+              for i in range(n_active)]
+    ray.get([a.ready.remote() for a in actors])
+    return actors
+
+
+def _once_xfer_in(buf, actors):
+    """Broadcast one object to every actor, as DGEMM scatters B.
+
+    The put happens before the timer.  ray_free() afterwards removes the object
+    from every node's store, so the next round transfers it again."""
+    from ray._private.internal_api import free as ray_free
+    ref = ray.put(buf)
+    t0 = time.perf_counter()
+    ray.get([a.recv.remote(ref) for a in actors])
+    t = time.perf_counter() - t0
+    ray_free([ref])
+    return t
+
+
+def _once_xfer_out(actors):
+    """Fetch each actor's prepared buffer to the head, as DGEMM gathers C."""
+    from ray._private.internal_api import free as ray_free
+    t0 = time.perf_counter()
+    refs = [a.send.remote() for a in actors]
+    outs = ray.get(refs)
+    t = time.perf_counter() - t0
+    del outs
+    ray_free(refs)
+    return t
 
 
 def _pinned(node_id):
@@ -674,6 +773,12 @@ def _once_cg_n(actors, n, niter, target_ms, min_reps, max_reps):
 # ---------------------------------------------------------------------------
 
 SCALING_FIELDS = [
+    # platform, tls : configuration of the campaign that wrote the row
+    #                 (sev|plain, tls|notls), so CSVs from the 2x2 ablation
+    #                 can be concatenated without relying on file names.
+    # netem         : network emulation on the worker taps (netem.sh tag,
+    #                 e.g. d0.25ms_r10gbit); empty for the bare bridge.
+    "platform", "tls", "netem",
     "N", "run", "workload", "size",
     # scatter_ms    : DGEMM: DGEMMWorker.load() wall time — ack means inputs are
     #                 local on the worker node (true network scatter).
@@ -685,8 +790,18 @@ SCALING_FIELDS = [
     #                 Ray scheduling, worker input-fetch, and head overhead.
     # round_ms      : compute() submission to ray.get() return (excludes scatter).
     # full_round_ms : scatter_ms + round_ms — true end-to-end wall time.
+    #                 XFER_IN/XFER_OUT: the transfer round alone (scatter and
+    #                 compute are 0, so noncompute_ms = round_ms).
     "scatter_ms", "compute_max_ms", "noncompute_ms", "round_ms", "full_round_ms",
     "throughput", "unit",
+    # DGEMM only (empty for other workloads):
+    # put_ms        : head-side ray.put of B and the A-blocks (serialization
+    #                 into the head's object store, on the host).  Not part
+    #                 of full_round_ms.
+    # copy_max_ms   : slowest worker's heap copy of its inputs inside load().
+    #                 Part of scatter_ms; scatter_ms - copy_max_ms approximates
+    #                 transfer + deserialization + RPC.
+    "put_ms", "copy_max_ms",
 ]
 
 
@@ -700,11 +815,14 @@ def _make_writer(csv_path):
     return f, w
 
 
-def _emit(writer, f_out, n_active, run_idx, workload, size,
-          t_sc, t_round, t_comp, throughput, unit_str):
+def _emit(writer, f_out, meta, n_active, run_idx, workload, size,
+          t_sc, t_round, t_comp, throughput, unit_str, t_put=None, t_copy=None):
     t_full      = t_sc + t_round          # true end-to-end (scatter + round)
     noncompute  = max(0.0, t_full - t_comp)
     row = {
+        "platform":        meta["platform"],
+        "tls":             meta["tls"],
+        "netem":           meta.get("netem", ""),
         "N":               n_active,
         "run":             run_idx,
         "workload":        workload,
@@ -716,6 +834,8 @@ def _emit(writer, f_out, n_active, run_idx, workload, size,
         "full_round_ms":   f"{t_full * 1e3:.3f}",
         "throughput":      f"{throughput:.4f}",
         "unit":            unit_str,
+        "put_ms":          "" if t_put is None else f"{t_put * 1e3:.3f}",
+        "copy_max_ms":     "" if t_copy is None else f"{t_copy * 1e3:.3f}",
     }
     if writer:
         writer.writerow(row)
@@ -727,17 +847,20 @@ def _emit(writer, f_out, n_active, run_idx, workload, size,
 # ---------------------------------------------------------------------------
 
 def run_scaling(scaling_list, runs, head_ip, csv_path, timeout,
-                workloads=None, cg_classes_arg=None):
+                workloads=None, cg_classes_arg=None, meta=None):
     """
     For each N in scaling_list: create a STRICT_SPREAD placement group across
     N worker nodes, run the selected workloads `runs` times each, write every
     row to the CSV immediately.
 
-    workloads: set of strings from {"DGEMM","EP","STREAM","RANDOM","CG"}.
-               Defaults to all five.
+    workloads: set of strings from {"DGEMM","XFER","EP","STREAM","RANDOM","CG"}.
+               Defaults to all six.
+    meta:      {"platform": ..., "tls": ...} written into every row.
     """
     if workloads is None:
-        workloads = {"DGEMM", "EP", "STREAM", "RANDOM", "CG"}
+        workloads = set(ALL_WORKLOADS)
+    if meta is None:
+        meta = {"platform": "unknown", "tls": "unknown", "netem": ""}
 
     if cg_classes_arg:
         cg_classes = [c.strip() for c in cg_classes_arg.split(",")]
@@ -800,13 +923,42 @@ def run_scaling(scaling_list, runs, head_ip, csv_path, timeout,
                     for _ in range(2):          # warm-up (not recorded)
                         _once_dgemm_actors(m, dgemm_actors)
                     for run_idx in range(1, runs + 1):
-                        t_sc, t_rd, t_cp, flops = _once_dgemm_actors(m, dgemm_actors)
+                        t_sc, t_rd, t_cp, flops, t_put, t_copy = _once_dgemm_actors(
+                            m, dgemm_actors)
                         tp = flops / t_cp / 1e9 if t_cp > 0 else 0.0
-                        _emit(writer, f_out, n_active, run_idx,
-                              "DGEMM", str(m), t_sc, t_rd, t_cp, tp, "GFLOP/s")
+                        _emit(writer, f_out, meta, n_active, run_idx,
+                              "DGEMM", str(m), t_sc, t_rd, t_cp, tp, "GFLOP/s",
+                              t_put=t_put, t_copy=t_copy)
                     print("d", end="", flush=True)
                     for actor in dgemm_actors:
                         ray.kill(actor)
+
+            # ── XFER: object transfer only, both DGEMM directions ─────────
+            # After DGEMM, so its actors are gone before these allocate.
+            # throughput is aggregate MiB/s over all N workers; for the 8B
+            # size it is the round latency in ms instead.
+            if "XFER" in workloads and n_active in XFER_NS:
+                xfer_actors = _make_xfer_actors(n_active, worker_node_ids)
+                for label, nbytes in XFER_SIZES.items():
+                    buf = np.ones(max(nbytes // 8, 1), dtype=np.float64)
+                    ray.get([a.prepare.remote(nbytes) for a in xfer_actors])
+                    for direction, once in (("XFER_IN", lambda: _once_xfer_in(buf, xfer_actors)),
+                                            ("XFER_OUT", lambda: _once_xfer_out(xfer_actors))):
+                        for _ in range(2):      # warm-up (not recorded)
+                            once()
+                        for run_idx in range(1, runs + 1):
+                            t = once()
+                            if nbytes < (1 << 20):
+                                tp, unit = t * 1e3, "ms/round"
+                            else:
+                                tp = n_active * nbytes / t / (1 << 20) if t > 0 else 0.0
+                                unit = "MiB/s"
+                            _emit(writer, f_out, meta, n_active, run_idx,
+                                  direction, label, 0.0, t, 0.0, tp, unit)
+                    del buf
+                    print("x", end="", flush=True)
+                for actor in xfer_actors:
+                    ray.kill(actor)
 
             # ── EP ─────────────────────────────────────────────────────────
             if "EP" in workloads:
@@ -815,7 +967,7 @@ def run_scaling(scaling_list, runs, head_ip, csv_path, timeout,
                         exp = pairs.bit_length() - 1
                         t_sc, t_rd, t_cp, total_p = _once_ep_n(pairs, n_active, worker_node_ids)
                         tp = total_p / t_cp / 1e6 if t_cp > 0 else 0.0
-                        _emit(writer, f_out, n_active, run_idx,
+                        _emit(writer, f_out, meta, n_active, run_idx,
                               "EP", f"2^{exp}", t_sc, t_rd, t_cp, tp, "Mop/s")
                     print("e", end="", flush=True)
 
@@ -828,7 +980,7 @@ def run_scaling(scaling_list, runs, head_ip, csv_path, timeout,
                         STREAM_CHUNK_ELEMS,
                     )
                     tp = total_bytes / t_cp / (1024 ** 3) if t_cp > 0 else 0.0
-                    _emit(writer, f_out, n_active, run_idx,
+                    _emit(writer, f_out, meta, n_active, run_idx,
                           "STREAM", "128MiB", t_sc, t_rd, t_cp, tp, "GiB/s")
                     print("s", end="", flush=True)
 
@@ -841,7 +993,7 @@ def run_scaling(scaling_list, runs, head_ip, csv_path, timeout,
                     )
                     # ns/access = slowest worker compute time / accesses
                     tp = t_cp / RANDOM_MEASURED * 1e9 if t_cp > 0 else 0.0
-                    _emit(writer, f_out, n_active, run_idx,
+                    _emit(writer, f_out, meta, n_active, run_idx,
                           "RANDOM", "256MiB", t_sc, t_rd, t_cp, tp, "ns/access")
                     print("r", end="", flush=True)
 
@@ -857,7 +1009,7 @@ def run_scaling(scaling_list, runs, head_ip, csv_path, timeout,
                             CG_SPMV_MAX_REPS)
                         ops = 2 * p["n"] * p["nz"] * p["niter"]
                         tp = ops / t_cp / 1e6 if t_cp > 0 else 0.0
-                        _emit(writer, f_out, n_active, run_idx,
+                        _emit(writer, f_out, meta, n_active, run_idx,
                               "CG", cls, t_sc, t_rd, t_cp, tp, "Mop/s")
                         print("c", end="", flush=True)
                     for actor in actors:
@@ -886,9 +1038,16 @@ def main():
                     help="comma-separated worker counts, e.g. 1,2,...,13")
     ap.add_argument("--runs",     type=int, default=10,
                     help="runs per scaling point (default: 10)")
-    ap.add_argument("--workloads", metavar="DGEMM,EP,STREAM,RANDOM,CG",
-                    default="DGEMM,EP,STREAM,RANDOM,CG",
+    ap.add_argument("--workloads", metavar=",".join(ALL_WORKLOADS),
+                    default=",".join(ALL_WORKLOADS),
                     help="comma-separated workloads to run (default: all)")
+    ap.add_argument("--platform", choices=("sev", "plain", "unknown"), default="unknown",
+                    help="worker platform, recorded in every CSV row")
+    ap.add_argument("--tls", choices=("tls", "notls"),
+                    help="Ray channel encryption, recorded in every CSV row; "
+                         "must match RAY_USE_TLS (default: taken from RAY_USE_TLS)")
+    ap.add_argument("--netem", default="", metavar="TAG",
+                    help="network emulation label (netem.sh tag), recorded in every CSV row")
     ap.add_argument("--cg-classes", metavar="S,W,A,...",
                     help="CG classes to run (default: S,W,A)")
     # Legacy flags kept for backward compatibility with run-scaling-*.sh scripts
@@ -905,6 +1064,18 @@ def main():
         args.workloads = "CG"
 
     workloads = {w.strip().upper() for w in args.workloads.split(",")}
+    unknown = workloads - set(ALL_WORKLOADS)
+    if unknown:
+        sys.exit(f"unknown workload(s): {','.join(sorted(unknown))}")
+
+    # The driver joins the cluster with the same RAY_USE_TLS as the head, so
+    # the environment is the ground truth for the tls column.  A worker whose
+    # setting differs from the head's cannot join at all, so a cluster that
+    # reaches the benchmark runs one setting throughout.
+    env_tls = "tls" if os.environ.get("RAY_USE_TLS", "0").strip().lower() in ("1", "true") else "notls"
+    if args.tls is not None and args.tls != env_tls:
+        sys.exit(f"--tls {args.tls} contradicts RAY_USE_TLS={os.environ.get('RAY_USE_TLS', '')!r}")
+    meta = {"platform": args.platform, "tls": env_tls, "netem": args.netem}
 
     cg_classes_arg = args.cg_classes
     if args.skip_cg_a and not cg_classes_arg:
@@ -916,7 +1087,7 @@ def main():
     scaling_list = [int(x.strip()) for x in args.scaling.split(",")]
     run_scaling(
         scaling_list, args.runs, head_ip, args.csv, args.timeout,
-        workloads=workloads, cg_classes_arg=cg_classes_arg,
+        workloads=workloads, cg_classes_arg=cg_classes_arg, meta=meta,
     )
     ray.shutdown()
 
