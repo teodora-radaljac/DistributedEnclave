@@ -3,7 +3,6 @@ package main
 import (
 	"bytes"
 	"crypto/ecdsa"
-	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
@@ -54,12 +53,7 @@ func run(addr string) error {
 		return err
 	}
 
-	key, csrPEM, err := generateCSR()
-	if err != nil {
-		return fmt.Errorf("generate CSR: %w", err)
-	}
-
-	atlasCert, err := atls.GenerateCertificate()
+	atlasCert, key, csrPEM, err := newWorkerIdentity()
 	if err != nil {
 		return err
 	}
@@ -126,19 +120,37 @@ func run(addr string) error {
 	return nil
 }
 
-func generateCSR() (*ecdsa.PrivateKey, []byte, error) {
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+// newWorkerIdentity creates the worker's single ephemeral key pair for this
+// computation and returns it with a self-signed EA identity certificate and a
+// CSR for the same key. The EA authenticator proves possession of the key and
+// the SEV-SNP REPORT_DATA binds its public half, so the server can check that
+// the Ray TLS certificate it issues is for the attested key. The private key
+// never leaves the CVM.
+func newWorkerIdentity() (tls.Certificate, *ecdsa.PrivateKey, []byte, error) {
+	identity, err := atls.GenerateCertificate()
 	if err != nil {
-		return nil, nil, err
+		return tls.Certificate{}, nil, nil, fmt.Errorf("generate identity: %w", err)
 	}
+	key, ok := identity.PrivateKey.(*ecdsa.PrivateKey)
+	if !ok {
+		return tls.Certificate{}, nil, nil, fmt.Errorf("identity key is %T, want *ecdsa.PrivateKey", identity.PrivateKey)
+	}
+	csrPEM, err := generateCSR(key)
+	if err != nil {
+		return tls.Certificate{}, nil, nil, fmt.Errorf("generate CSR: %w", err)
+	}
+	return identity, key, csrPEM, nil
+}
+
+func generateCSR(key *ecdsa.PrivateKey) ([]byte, error) {
 	tmpl := &x509.CertificateRequest{
 		Subject: pkix.Name{CommonName: "fort-ray-worker"},
 	}
 	der, err := x509.CreateCertificateRequest(rand.Reader, tmpl, key)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
-	return key, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE REQUEST", Bytes: der}), nil
+	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE REQUEST", Bytes: der}), nil
 }
 
 // splitCerts decodes the first two PEM blocks from data (worker cert, CA cert).

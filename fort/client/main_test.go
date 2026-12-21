@@ -1,9 +1,39 @@
 package main
 
 import (
+	"crypto/x509"
+	"encoding/pem"
 	"errors"
 	"testing"
 )
+
+func TestNewWorkerIdentityUsesOneKey(t *testing.T) {
+	identity, key, csrPEM, err := newWorkerIdentity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	leaf, err := x509.ParseCertificate(identity.Certificate[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	block, _ := pem.Decode(csrPEM)
+	if block == nil {
+		t.Fatal("no PEM block in CSR")
+	}
+	csr, err := x509.ParseCertificateRequest(block.Bytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := csr.CheckSignature(); err != nil {
+		t.Fatal(err)
+	}
+	if !key.PublicKey.Equal(leaf.PublicKey) {
+		t.Fatal("returned key is not the EA identity key")
+	}
+	if !key.PublicKey.Equal(csr.PublicKey) {
+		t.Fatal("CSR is not for the EA identity key")
+	}
+}
 
 func TestParseKernelCmdline(t *testing.T) {
 	params := parseKernelCmdline("console=ttyS0 verifier_ip=192.0.2.10 verifier_port=8443 root=/dev/ram0")
