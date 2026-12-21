@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"crypto"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -10,6 +11,7 @@ import (
 	"crypto/x509/pkix"
 	"encoding/hex"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"log"
 	"math/big"
@@ -21,6 +23,7 @@ import (
 
 	"github.com/danko-miladinovic/fort/atls"
 	"github.com/danko-miladinovic/fort/atls/attestation"
+	"github.com/danko-miladinovic/fort/atls/ea"
 )
 
 // issuingCA holds a self-signed CA and issues short-lived leaf certs.
@@ -79,7 +82,31 @@ func (ca *issuingCA) issue(pub interface{}, cn string, ips []net.IP) ([]byte, er
 	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), nil
 }
 
-func (ca *issuingCA) signCSR(csrPEM []byte, workerIP string) ([]byte, error) {
+// admittedLeaf returns the EA leaf certificate whose key is bound to verified
+// attestation evidence on this connection, or an error if the worker must not
+// be admitted. A non-nil ValidationResult alone proves nothing: the EA layer
+// also returns one for an empty authenticator and for a certificate that
+// carries no attestation extension.
+func admittedLeaf(res *ea.ValidationResult) (*x509.Certificate, error) {
+	switch {
+	case res == nil:
+		return nil, errors.New("no authenticator was validated")
+	case res.Empty || len(res.Chain) == 0:
+		return nil, errors.New("empty authenticator: no certificate presented")
+	case res.Attestation == nil:
+		return nil, errors.New("authenticator carries no attestation evidence")
+	case !res.Attestation.EvidenceVerified:
+		return nil, errors.New("attestation evidence was not verified")
+	case !res.Attestation.BindingVerified:
+		return nil, errors.New("attestation binder was not verified")
+	}
+	return res.Chain[0], nil
+}
+
+// signCSR issues a Ray TLS certificate only for the key that was attested:
+// the CSR must carry the same public key as attestedLeaf, the EA leaf whose
+// key the SEV-SNP REPORT_DATA binds.
+func (ca *issuingCA) signCSR(csrPEM []byte, workerIP string, attestedLeaf *x509.Certificate) ([]byte, error) {
 	block, _ := pem.Decode(csrPEM)
 	if block == nil {
 		return nil, fmt.Errorf("no PEM block in CSR")
@@ -90,6 +117,13 @@ func (ca *issuingCA) signCSR(csrPEM []byte, workerIP string) ([]byte, error) {
 	}
 	if err := csr.CheckSignature(); err != nil {
 		return nil, fmt.Errorf("CSR signature: %w", err)
+	}
+	if attestedLeaf == nil {
+		return nil, errors.New("no attested key to issue for")
+	}
+	attestedKey, ok := attestedLeaf.PublicKey.(interface{ Equal(crypto.PublicKey) bool })
+	if !ok || !attestedKey.Equal(csr.PublicKey) {
+		return nil, errors.New("CSR public key differs from the attested key")
 	}
 	var ips []net.IP
 	if ip := net.ParseIP(workerIP); ip != nil {
@@ -272,12 +306,12 @@ func handleConn(conn net.Conn, ca *issuingCA) {
 		log.Printf("reject %s: not an ATLS connection", conn.RemoteAddr())
 		return
 	}
-	attested := atlsConn.ValidationResult != nil
-	log.Printf("connection from %s attested=%v", conn.RemoteAddr(), attested)
-	if !attested {
-		log.Printf("reject %s: attestation required", conn.RemoteAddr())
+	attestedLeaf, err := admittedLeaf(atlsConn.ValidationResult)
+	if err != nil {
+		log.Printf("reject %s: attestation required: %v", conn.RemoteAddr(), err)
 		return
 	}
+	log.Printf("connection from %s attested", conn.RemoteAddr())
 
 	// Read CSR PEM line by line until the end marker.
 	scanner := bufio.NewScanner(conn)
@@ -296,7 +330,7 @@ func handleConn(conn net.Conn, ca *issuingCA) {
 	csrPEM := []byte(strings.Join(lines, "\n") + "\n")
 
 	workerIP, _, _ := net.SplitHostPort(conn.RemoteAddr().String())
-	workerCert, err := ca.signCSR(csrPEM, workerIP)
+	workerCert, err := ca.signCSR(csrPEM, workerIP, attestedLeaf)
 	if err != nil {
 		log.Printf("sign CSR for %s: %v", workerIP, err)
 		return
