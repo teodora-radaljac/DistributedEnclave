@@ -3,7 +3,6 @@ package main
 import (
 	"bytes"
 	"crypto/ecdsa"
-	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
@@ -19,6 +18,7 @@ import (
 	"time"
 
 	"github.com/danko-miladinovic/fort/atls"
+	"github.com/danko-miladinovic/fort/atls/ea"
 )
 
 const (
@@ -38,36 +38,88 @@ const (
 
 func main() {
 	addr := resolveDialAddress(os.Getenv, os.ReadFile)
-	for {
-		if err := run(addr); err != nil {
+	firstAttempt := uptime()
+	for attempt := 1; ; attempt++ {
+		t, err := run(addr)
+		if err != nil {
 			log.Printf("client connection to %s failed: %v", addr, err)
 			time.Sleep(connectRetryInterval)
 			continue
 		}
+		t.attempts, t.uptimeStart, t.uptimeDone = attempt, firstAttempt, uptime()
+		log.Printf("FORT_ENROLL %s", t)
 		return
 	}
 }
 
-func run(addr string) error {
+// enrollTiming is the worker-side breakdown of the successful enrollment,
+// logged as one FORT_ENROLL line on the console (and so in the host's worker
+// log), which analysis/enroll_times.py joins with the verifier's ENROLL line.
+//
+//	tcp       TCP connect to the verifier
+//	tls       TLS 1.3 handshake
+//	ea        authenticator request received to authenticator sent, which
+//	          includes fetching the SEV-SNP report
+//	evidence  building the attestation extension (the report fetch), part of ea
+//	issue     CSR sent to certificates received; includes the verifier's
+//	          evidence check and signing
+//	total     the successful attempt, connect to certificates on disk
+//
+// uptime_start_s is the guest uptime at the first attempt and uptime_done_s
+// when the certificates were written, so failed attempts (verifier not up
+// yet) show as attempts > 1 and a gap between the two.
+type enrollTiming struct {
+	worker                               string
+	tcp, tls, ea, evidence, issue, total time.Duration
+	attempts                             int
+	uptimeStart, uptimeDone              float64
+}
+
+func (t enrollTiming) String() string {
+	ms := func(d time.Duration) string { return fmt.Sprintf("%.3f", float64(d)/float64(time.Millisecond)) }
+	return fmt.Sprintf("worker=%s tcp_ms=%s tls_ms=%s ea_ms=%s evidence_ms=%s issue_ms=%s total_ms=%s attempts=%d uptime_start_s=%.3f uptime_done_s=%.3f",
+		t.worker, ms(t.tcp), ms(t.tls), ms(t.ea), ms(t.evidence), ms(t.issue), ms(t.total),
+		t.attempts, t.uptimeStart, t.uptimeDone)
+}
+
+// uptime returns seconds since the guest kernel booted, or -1.
+func uptime() float64 {
+	data, err := os.ReadFile("/proc/uptime")
+	if err != nil {
+		return -1
+	}
+	fields := strings.Fields(string(data))
+	if len(fields) == 0 {
+		return -1
+	}
+	v, err := strconv.ParseFloat(fields[0], 64)
+	if err != nil {
+		return -1
+	}
+	return v
+}
+
+// enrollTimeout bounds one attempt, so a verifier that stops answering makes
+// the worker retry instead of hanging.
+const enrollTimeout = 2 * time.Minute
+
+func run(addr string) (enrollTiming, error) {
+	var t enrollTiming
 	useSEVSNPAttestation, err := resolveSEVSNPAttestation(os.Getenv, os.ReadFile)
 	if err != nil {
-		return err
+		return t, err
 	}
 
-	key, csrPEM, err := generateCSR()
+	atlasCert, key, csrPEM, err := newWorkerIdentity()
 	if err != nil {
-		return fmt.Errorf("generate CSR: %w", err)
-	}
-
-	atlasCert, err := atls.GenerateCertificate()
-	if err != nil {
-		return err
+		return t, err
 	}
 	pinnedDER, err := loadPinnedServerCert(pinnedServerCertPath)
 	if err != nil {
-		return err
+		return t, err
 	}
-	conn, err := atls.Dial("tcp", addr, &atls.ClientConfig{
+	buildExtensions := atls.AttesterLeafExtensions(useSEVSNPAttestation)
+	cfg := &atls.ClientConfig{
 		TLSConfig: &tls.Config{
 			// InsecureSkipVerify skips Go's built-in chain check (the server cert
 			// is self-signed, so chain verification would always fail). The actual
@@ -83,62 +135,109 @@ func run(addr string) error {
 				return nil
 			},
 		},
-		Identity:            atlasCert,
-		BuildLeafExtensions: atls.AttesterLeafExtensions(useSEVSNPAttestation),
-	})
-	if err != nil {
-		return err
+		Identity: atlasCert,
+		BuildLeafExtensions: func(st *tls.ConnectionState, req *ea.AuthenticatorRequest, leaf *x509.Certificate) ([]ea.Extension, error) {
+			t0 := time.Now()
+			exts, err := buildExtensions(st, req, leaf)
+			t.evidence = time.Since(t0)
+			return exts, err
+		},
 	}
-	defer conn.Close()
+
+	// The steps of atls.Dial, done one by one so each can be timed.
+	start := time.Now()
+	raw, err := net.DialTimeout("tcp", addr, 10*time.Second)
+	if err != nil {
+		return t, err
+	}
+	defer raw.Close()
+	t.tcp = time.Since(start)
+	t.worker, _, _ = net.SplitHostPort(raw.LocalAddr().String())
+	_ = raw.SetDeadline(start.Add(enrollTimeout))
+
+	tlsConn := tls.Client(raw, cfg.TLSConfig.Clone())
+	mark := time.Now()
+	if err := tlsConn.Handshake(); err != nil {
+		return t, err
+	}
+	t.tls = time.Since(mark)
+
+	mark = time.Now()
+	conn, err := atls.Client(tlsConn, cfg) // the TLS handshake is already done
+	if err != nil {
+		return t, err
+	}
+	t.ea = time.Since(mark)
 	log.Printf("EA bootstrap complete; sending CSR")
 
+	mark = time.Now()
 	if _, err := conn.Write(csrPEM); err != nil {
-		return fmt.Errorf("send CSR: %w", err)
+		return t, fmt.Errorf("send CSR: %w", err)
 	}
 
 	// Server closes the connection after sending certs; read until EOF.
 	certData, err := io.ReadAll(conn)
 	if err != nil {
-		return fmt.Errorf("read certs: %w", err)
+		return t, fmt.Errorf("read certs: %w", err)
 	}
+	t.issue = time.Since(mark)
 
 	workerCertPEM, caCertPEM, err := splitCerts(certData)
 	if err != nil {
-		return fmt.Errorf("parse cert response: %w", err)
+		return t, fmt.Errorf("parse cert response: %w", err)
 	}
 
 	keyDER, err := x509.MarshalECPrivateKey(key)
 	if err != nil {
-		return fmt.Errorf("marshal key: %w", err)
+		return t, fmt.Errorf("marshal key: %w", err)
 	}
 	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})
 
 	if err := os.WriteFile(rayCertDir+"/ray-worker.crt", workerCertPEM, 0644); err != nil {
-		return fmt.Errorf("write worker cert: %w", err)
+		return t, fmt.Errorf("write worker cert: %w", err)
 	}
 	if err := os.WriteFile(rayCertDir+"/ray-worker.key", keyPEM, 0600); err != nil {
-		return fmt.Errorf("write worker key: %w", err)
+		return t, fmt.Errorf("write worker key: %w", err)
 	}
 	if err := os.WriteFile(rayCertDir+"/ca.crt", caCertPEM, 0644); err != nil {
-		return fmt.Errorf("write CA cert: %w", err)
+		return t, fmt.Errorf("write CA cert: %w", err)
 	}
+	t.total = time.Since(start)
 	log.Printf("Ray TLS certs written to %s", rayCertDir)
-	return nil
+	return t, nil
 }
 
-func generateCSR() (*ecdsa.PrivateKey, []byte, error) {
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+// newWorkerIdentity creates the worker's single ephemeral key pair for this
+// computation and returns it with a self-signed EA identity certificate and a
+// CSR for the same key. The EA authenticator proves possession of the key and
+// the SEV-SNP REPORT_DATA binds its public half, so the server can check that
+// the Ray TLS certificate it issues is for the attested key. The private key
+// never leaves the CVM.
+func newWorkerIdentity() (tls.Certificate, *ecdsa.PrivateKey, []byte, error) {
+	identity, err := atls.GenerateCertificate()
 	if err != nil {
-		return nil, nil, err
+		return tls.Certificate{}, nil, nil, fmt.Errorf("generate identity: %w", err)
 	}
+	key, ok := identity.PrivateKey.(*ecdsa.PrivateKey)
+	if !ok {
+		return tls.Certificate{}, nil, nil, fmt.Errorf("identity key is %T, want *ecdsa.PrivateKey", identity.PrivateKey)
+	}
+	csrPEM, err := generateCSR(key)
+	if err != nil {
+		return tls.Certificate{}, nil, nil, fmt.Errorf("generate CSR: %w", err)
+	}
+	return identity, key, csrPEM, nil
+}
+
+func generateCSR(key *ecdsa.PrivateKey) ([]byte, error) {
 	tmpl := &x509.CertificateRequest{
 		Subject: pkix.Name{CommonName: "fort-ray-worker"},
 	}
 	der, err := x509.CreateCertificateRequest(rand.Reader, tmpl, key)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
-	return key, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE REQUEST", Bytes: der}), nil
+	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE REQUEST", Bytes: der}), nil
 }
 
 // splitCerts decodes the first two PEM blocks from data (worker cert, CA cert).

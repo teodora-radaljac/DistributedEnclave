@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"crypto"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -10,6 +11,7 @@ import (
 	"crypto/x509/pkix"
 	"encoding/hex"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"log"
 	"math/big"
@@ -21,6 +23,7 @@ import (
 
 	"github.com/danko-miladinovic/fort/atls"
 	"github.com/danko-miladinovic/fort/atls/attestation"
+	"github.com/danko-miladinovic/fort/atls/ea"
 )
 
 // issuingCA holds a self-signed CA and issues short-lived leaf certs.
@@ -79,7 +82,31 @@ func (ca *issuingCA) issue(pub interface{}, cn string, ips []net.IP) ([]byte, er
 	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), nil
 }
 
-func (ca *issuingCA) signCSR(csrPEM []byte, workerIP string) ([]byte, error) {
+// admittedLeaf returns the EA leaf certificate whose key is bound to verified
+// attestation evidence on this connection, or an error if the worker must not
+// be admitted. A non-nil ValidationResult alone proves nothing: the EA layer
+// also returns one for an empty authenticator and for a certificate that
+// carries no attestation extension.
+func admittedLeaf(res *ea.ValidationResult) (*x509.Certificate, error) {
+	switch {
+	case res == nil:
+		return nil, errors.New("no authenticator was validated")
+	case res.Empty || len(res.Chain) == 0:
+		return nil, errors.New("empty authenticator: no certificate presented")
+	case res.Attestation == nil:
+		return nil, errors.New("authenticator carries no attestation evidence")
+	case !res.Attestation.EvidenceVerified:
+		return nil, errors.New("attestation evidence was not verified")
+	case !res.Attestation.BindingVerified:
+		return nil, errors.New("attestation binder was not verified")
+	}
+	return res.Chain[0], nil
+}
+
+// signCSR issues a Ray TLS certificate only for the key that was attested:
+// the CSR must carry the same public key as attestedLeaf, the EA leaf whose
+// key the SEV-SNP REPORT_DATA binds.
+func (ca *issuingCA) signCSR(csrPEM []byte, workerIP string, attestedLeaf *x509.Certificate) ([]byte, error) {
 	block, _ := pem.Decode(csrPEM)
 	if block == nil {
 		return nil, fmt.Errorf("no PEM block in CSR")
@@ -90,6 +117,13 @@ func (ca *issuingCA) signCSR(csrPEM []byte, workerIP string) ([]byte, error) {
 	}
 	if err := csr.CheckSignature(); err != nil {
 		return nil, fmt.Errorf("CSR signature: %w", err)
+	}
+	if attestedLeaf == nil {
+		return nil, errors.New("no attested key to issue for")
+	}
+	attestedKey, ok := attestedLeaf.PublicKey.(interface{ Equal(crypto.PublicKey) bool })
+	if !ok || !attestedKey.Equal(csr.PublicKey) {
+		return nil, errors.New("CSR public key differs from the attested key")
 	}
 	var ips []net.IP
 	if ip := net.ParseIP(workerIP); ip != nil {
@@ -171,6 +205,9 @@ func loadOrGenerateATLSCert(certPath, keyPath string) (tls.Certificate, error) {
 }
 
 func main() {
+	// Microsecond log timestamps: enrollment lines are correlated across
+	// workers by analysis/enroll_times.py.
+	log.SetFlags(log.LstdFlags | log.Lmicroseconds)
 	addr := envOrDefault("ATLS_ADDR", "0.0.0.0:9443")
 	headIP := envOrDefault("RAY_HEAD_IP", "127.0.0.1")
 	caCertPath := envOrDefault("RAY_CA_CERT_PATH", "ca.crt")
@@ -237,7 +274,13 @@ func main() {
 	if err != nil {
 		log.Fatalf("ATLS identity: %v", err)
 	}
-	ln, err := atls.Listen("tcp", addr, &atls.ServerConfig{
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer ln.Close()
+	log.Printf("ATLS server listening on %s", ln.Addr())
+	serve(ln, &atls.ServerConfig{
 		TLSConfig: &tls.Config{
 			Certificates: []tls.Certificate{atlasCert},
 			MinVersion:   tls.VersionTLS13,
@@ -247,40 +290,129 @@ func main() {
 		AttestationPolicy: attestation.VerificationPolicy{
 			EvidenceVerifier: snpVerifier,
 		},
-	})
-	if err != nil {
-		log.Fatal(err)
-	}
-	defer ln.Close()
-	log.Printf("ATLS server listening on %s", ln.Addr())
+	}, ca)
+}
 
+// enrollTimeout bounds one whole enrollment (TLS handshake, authenticator,
+// CSR and reply), so a stalled or malicious client cannot hold a goroutine
+// and its socket forever.
+const enrollTimeout = 2 * time.Minute
+
+// serve accepts enrollment connections until ln is closed. Each connection is
+// handshaken in its own goroutine: atls.Listener.Accept runs the TLS and EA
+// handshakes inline, which serialises enrollment (workers that boot together
+// queue behind one another) and lets one client that never finishes its
+// handshake block every other worker.
+func serve(ln net.Listener, cfg *atls.ServerConfig, ca *issuingCA) {
 	for {
-		conn, err := ln.Accept()
+		raw, err := ln.Accept()
 		if err != nil {
+			if errors.Is(err, net.ErrClosed) {
+				return
+			}
 			log.Printf("accept error: %v", err)
 			continue
 		}
-		go handleConn(conn, ca)
+		go func() {
+			t, err := handleConn(raw, cfg, ca)
+			if err != nil {
+				log.Printf("ENROLL_REJECT %s err=%q", t, err)
+				return
+			}
+			log.Printf("ENROLL %s", t)
+		}()
 	}
 }
 
-func handleConn(conn net.Conn, ca *issuingCA) {
-	defer conn.Close()
+// enrollTiming is the server-side breakdown of one enrollment, logged as a
+// single ENROLL line that analysis/enroll_times.py parses.
+//
+//	tls     TLS 1.3 handshake
+//	ea      authenticator request to validated authenticator: the worker
+//	        fetching its SEV-SNP report and building the authenticator, plus
+//	        verify
+//	verify  evidence verification alone (AMD chain and report checks), part of ea
+//	csr     reading the CSR
+//	issue   checking the CSR against the attested key and signing it
+//	send    writing the certificates
+//	total   accept to last byte sent
+type enrollTiming struct {
+	worker                                   string
+	stage                                    string
+	tls, ea, verify, csr, issue, send, total time.Duration
+	done                                     time.Time
+}
 
-	atlsConn, ok := conn.(*atls.Conn)
-	if !ok {
-		log.Printf("reject %s: not an ATLS connection", conn.RemoteAddr())
-		return
+func (t enrollTiming) String() string {
+	ms := func(d time.Duration) string { return fmt.Sprintf("%.3f", float64(d)/float64(time.Millisecond)) }
+	return fmt.Sprintf("worker=%s stage=%s tls_ms=%s ea_ms=%s verify_ms=%s csr_ms=%s issue_ms=%s send_ms=%s total_ms=%s done_unix=%.6f",
+		t.worker, t.stage, ms(t.tls), ms(t.ea), ms(t.verify), ms(t.csr), ms(t.issue), ms(t.send), ms(t.total),
+		float64(t.done.UnixNano())/1e9)
+}
+
+// timedVerifier measures the evidence verification of one connection.
+type timedVerifier struct {
+	inner attestation.EvidenceVerifier
+	took  time.Duration
+}
+
+func (v *timedVerifier) VerifyEvidence(evidence []byte, expectedReportData [64]byte) error {
+	t0 := time.Now()
+	err := v.inner.VerifyEvidence(evidence, expectedReportData)
+	v.took += time.Since(t0)
+	return err
+}
+
+// handleConn enrolls one worker: aTLS handshake with attestation, then a CSR
+// for the attested key, answered with the worker certificate and the CA
+// certificate. It returns the phase timing whether or not the worker was
+// admitted; stage names the phase that failed.
+func handleConn(raw net.Conn, cfg *atls.ServerConfig, ca *issuingCA) (enrollTiming, error) {
+	start := time.Now()
+	t := enrollTiming{stage: "tls"}
+	t.worker, _, _ = net.SplitHostPort(raw.RemoteAddr().String())
+	defer raw.Close()
+	finish := func(err error) (enrollTiming, error) {
+		t.done = time.Now()
+		t.total = t.done.Sub(start)
+		if err == nil {
+			t.stage = "done"
+		}
+		return t, err
 	}
-	attested := atlsConn.ValidationResult != nil
-	log.Printf("connection from %s attested=%v", conn.RemoteAddr(), attested)
-	if !attested {
-		log.Printf("reject %s: attestation required", conn.RemoteAddr())
-		return
+	_ = raw.SetDeadline(start.Add(enrollTimeout))
+
+	tlsConn := tls.Server(raw, cfg.TLSConfig.Clone())
+	mark := time.Now()
+	if err := tlsConn.Handshake(); err != nil {
+		return finish(fmt.Errorf("TLS handshake: %w", err))
+	}
+	t.tls = time.Since(mark)
+
+	// A per-connection copy of the config, so the verifier wrapper times this
+	// worker's evidence only.
+	connCfg := *cfg
+	verifier := &timedVerifier{inner: cfg.AttestationPolicy.EvidenceVerifier}
+	if verifier.inner != nil {
+		connCfg.AttestationPolicy.EvidenceVerifier = verifier
+	}
+	t.stage = "ea"
+	mark = time.Now()
+	atlsConn, err := atls.Server(tlsConn, &connCfg) // the TLS handshake is already done
+	t.ea, t.verify = time.Since(mark), verifier.took
+	if err != nil {
+		return finish(fmt.Errorf("authenticator: %w", err))
+	}
+	t.stage = "admit"
+	attestedLeaf, err := admittedLeaf(atlsConn.ValidationResult)
+	if err != nil {
+		return finish(fmt.Errorf("attestation required: %w", err))
 	}
 
 	// Read CSR PEM line by line until the end marker.
-	scanner := bufio.NewScanner(conn)
+	t.stage = "csr"
+	mark = time.Now()
+	scanner := bufio.NewScanner(atlsConn)
 	var lines []string
 	for scanner.Scan() {
 		line := scanner.Text()
@@ -290,28 +422,30 @@ func handleConn(conn net.Conn, ca *issuingCA) {
 		}
 	}
 	if err := scanner.Err(); err != nil {
-		log.Printf("read CSR from %s: %v", conn.RemoteAddr(), err)
-		return
+		return finish(fmt.Errorf("read CSR: %w", err))
 	}
+	t.csr = time.Since(mark)
 	csrPEM := []byte(strings.Join(lines, "\n") + "\n")
 
-	workerIP, _, _ := net.SplitHostPort(conn.RemoteAddr().String())
-	workerCert, err := ca.signCSR(csrPEM, workerIP)
+	t.stage = "issue"
+	mark = time.Now()
+	workerCert, err := ca.signCSR(csrPEM, t.worker, attestedLeaf)
 	if err != nil {
-		log.Printf("sign CSR for %s: %v", workerIP, err)
-		return
+		return finish(fmt.Errorf("sign CSR: %w", err))
 	}
+	t.issue = time.Since(mark)
 
 	// Send worker cert then CA cert; EOF on close signals the client to stop reading.
-	if _, err := conn.Write(workerCert); err != nil {
-		log.Printf("send cert to %s: %v", workerIP, err)
-		return
+	t.stage = "send"
+	mark = time.Now()
+	if _, err := atlsConn.Write(workerCert); err != nil {
+		return finish(fmt.Errorf("send cert: %w", err))
 	}
-	if _, err := conn.Write(ca.certPEM); err != nil {
-		log.Printf("send CA cert to %s: %v", workerIP, err)
-		return
+	if _, err := atlsConn.Write(ca.certPEM); err != nil {
+		return finish(fmt.Errorf("send CA cert: %w", err))
 	}
-	log.Printf("issued Ray TLS cert for worker %s", workerIP)
+	t.send = time.Since(mark)
+	return finish(nil)
 }
 
 func envOrDefault(key, fallback string) string {
